@@ -45,7 +45,7 @@ func nonStreaming(w http.ResponseWriter, r *http.Request) {
 	// }
 
 	
-	// NOTE: fix the response payload before sending back to the client
+	// NOTE: fix the response payload and set the content header and size before sending back to the client
     
 	w.WriteHeader(res.StatusCode)
 	io.Copy(w, res.Body)
