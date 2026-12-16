@@ -1,8 +1,8 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 )
@@ -16,13 +16,13 @@ type AddRequest struct{
 
 const targetURL = "https://api.groq.com/openai/v1/chat/completions"
 
-func nonStreaming(w http.ResponseWriter, r *http.Request) {
+func outboundRequest(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
-			return
+	if !ok {
+		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
+		return
 	}
-    req, err := http.NewRequest("POST", targetURL, r.Body)
+    req, err := http.NewRequestWithContext(r.Context(), "POST", targetURL, r.Body)
     if err != nil {
 	   	fmt.Printf("Could not init http.Flusher %v\n", err)
 	    return
@@ -36,26 +36,32 @@ func nonStreaming(w http.ResponseWriter, r *http.Request) {
 	   	fmt.Printf("Request Failed %v\n", err)
 	    return
     }
-    defer res.Body.Close()
-    
-	// _, err = io.ReadAll(res.Body)
-	// if err != nil {
-	// 	fmt.Printf("Error reading response: %v\n", err)
-	// 	return
-	// }
+    defer res.Body.Close()	
 
-	
-	// NOTE: fix the response payload and set the content header and size before sending back to the client
-    
+	for k, values := range res.Header {
+		for _, v := range values {
+			w.Header().Add(k, v)
+		}
+	}
 	w.WriteHeader(res.StatusCode)
-	io.Copy(w, res.Body)
-	flusher.Flush()
+	scanner := bufio.NewScanner(res.Body)
+	for scanner.Scan() {
+		line := scanner.Text()
+	    w.Write([]byte(line))
+	    flusher.Flush()
+	}
+	if err := scanner.Err(); err != nil {
+		fmt.Printf("Read Failed %v\n", err)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(500)
+		w.Write([]byte("Read has failed"))
+	}
 }
 
 func main() {
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("POST /v1/chat/completions", nonStreaming)
+	mux.HandleFunc("POST /v1/chat/completions", outboundRequest)
 	httpServer := &http.Server{Addr: ":3000", Handler: mux}
 
 	if err := httpServer.ListenAndServe(); err != nil {
