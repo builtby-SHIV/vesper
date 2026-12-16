@@ -3,8 +3,11 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"strconv"
+	"time"
 )
 
 type AddRequest struct{
@@ -17,6 +20,13 @@ type AddRequest struct{
 const targetURL = "https://api.groq.com/openai/v1/chat/completions"
 
 func outboundRequest(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	captureTTF := true
+	var (
+		elapsed time.Duration
+		size	int
+	)
+	
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
@@ -27,7 +37,7 @@ func outboundRequest(w http.ResponseWriter, r *http.Request) {
 	   	fmt.Printf("Could not init http.Flusher %v\n", err)
 	    return
     }
-    req.Header.Set("Authorization", "Bearer ")
+    req.Header.Set("Authorization", r.Header.Get("Authorization"))
     req.Header.Set("Content-Type", "application/json")
 
     client := http.Client{}
@@ -44,18 +54,31 @@ func outboundRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(res.StatusCode)
-	scanner := bufio.NewScanner(res.Body)
-	for scanner.Scan() {
-		line := scanner.Text()
-	    w.Write([]byte(line))
-	    flusher.Flush()
+
+	scanner := bufio.NewReader(res.Body)
+	for {
+		line, err := scanner.ReadString('\n')
+		if len(line) > 0 {
+			if captureTTF {
+				elapsed = time.Since(start)
+				fmt.Printf("%v\n", elapsed)
+				captureTTF = false
+			}
+		    w.Write([]byte(line))
+		    flusher.Flush()
+			size += len(line)
+		}
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			fmt.Printf("Parsing for client failed %v\n", err)
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Write([]byte("Read has failed"))
+			break
+		}	
 	}
-	if err := scanner.Err(); err != nil {
-		fmt.Printf("Read Failed %v\n", err)
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(500)
-		w.Write([]byte("Read has failed"))
-	}
+	w.Header().Set(http.TrailerPrefix+"X-Total-Bytes", strconv.Itoa(size))
 }
 
 func main() {
