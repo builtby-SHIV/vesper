@@ -2,11 +2,15 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -26,13 +30,15 @@ func outboundRequest(w http.ResponseWriter, r *http.Request) {
 		elapsed time.Duration
 		size	int
 	)
-	
+
+	ctx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-    req, err := http.NewRequestWithContext(r.Context(), "POST", targetURL, r.Body)
+    req, err := http.NewRequestWithContext(ctx, "POST", targetURL, r.Body)
     if err != nil {
 	   	fmt.Printf("Could not init http.Flusher %v\n", err)
 	    return
@@ -43,8 +49,17 @@ func outboundRequest(w http.ResponseWriter, r *http.Request) {
     client := http.Client{}
     res, err := client.Do(req)
     if err != nil {
-	   	fmt.Printf("Request Failed %v\n", err)
-	    return
+    	if r.Context().Err() != nil { // client left
+     		return
+     	}
+      var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			http.Error(w, "upstream timeout", http.StatusGatewayTimeout)
+		} else {
+			fmt.Printf("upstream call failed: %v\n", err)
+			http.Error(w, "upstream unavailable", http.StatusBadGateway)
+		}
+		return
     }
     defer res.Body.Close()	
 
@@ -58,25 +73,30 @@ func outboundRequest(w http.ResponseWriter, r *http.Request) {
 	scanner := bufio.NewReader(res.Body)
 	for {
 		line, err := scanner.ReadString('\n')
+		if err != nil {
+			if err == io.EOF && strings.Contains(line, "data: [DONE]"){
+				break
+			} else if r.Context().Err() != nil {
+				return
+			} else {
+				fmt.Printf("Broken stream %v\n", err)
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Write([]byte("Incomplete stream"))
+				break
+			}
+		}	
 		if len(line) > 0 {
 			if captureTTF {
 				elapsed = time.Since(start)
 				fmt.Printf("%v\n", elapsed)
 				captureTTF = false
 			}
-		    w.Write([]byte(line))
+   			if _, err := w.Write([]byte(line)); err != nil {
+				return // client gone
+			}
 		    flusher.Flush()
 			size += len(line)
 		}
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			fmt.Printf("Parsing for client failed %v\n", err)
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.Write([]byte("Read has failed"))
-			break
-		}	
 	}
 	w.Header().Set(http.TrailerPrefix+"X-Total-Bytes", strconv.Itoa(size))
 }
